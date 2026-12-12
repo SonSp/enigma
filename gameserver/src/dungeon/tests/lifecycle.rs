@@ -383,6 +383,7 @@ async fn completed_tutorial_sends_tasks_before_room_unlock() {
                 ..Default::default()
             },
             dungeon_update: DungeonUpdatePush::default(),
+            extra_dungeon_updates: Vec::new(),
             open_infos: vec![OpenInfo::default()],
             end_dungeon: EndDungeonPush::default(),
             compose_push: None,
@@ -830,6 +831,165 @@ async fn dungeon_unlocks_apply_prerequisites_rewards_and_tutorials_once() {
         dungeons::can_start_episode(&pool, 20, 501, selected_stage)
             .await
             .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn story_clear_also_clears_the_fairytale_episode() {
+    let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("data/excel2json");
+    let _ = config::init(data_dir.to_str().unwrap());
+    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    database::run_migrations(&pool).await.unwrap();
+    let player_id = 36;
+    sqlx::query(
+        "INSERT INTO users (id, username, created_at, updated_at)
+         VALUES (36, 'fairytale', 0, 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    database::db::starter_data::load_all_starter_data(&pool, player_id)
+        .await
+        .unwrap();
+
+    let episode = configs::get().episode.get(10403).unwrap();
+    let chain = configs::get().episode.get(episode.chain_episode).unwrap();
+    assert!(episode.chain_episode > 0);
+    assert_ne!(chain.chapter_id, episode.chapter_id);
+
+    let active = ActiveBattle {
+        fight_id: Some(
+            battle_db::create_fight_instance(
+                &pool,
+                battle_db::NewFightInstance {
+                    user_id: player_id,
+                    episode_id: episode.id,
+                    battle_id: episode.battle_id,
+                    multiplication: 1,
+                    entry_cost: "{}",
+                    checkpoint: "{}",
+                    created_at: 0,
+                },
+            )
+            .await
+            .unwrap(),
+        ),
+        chapter_id: episode.chapter_id,
+        episode_id: episode.id,
+        battle_id: episode.battle_id,
+        fight_group: Some(Default::default()),
+        ..Default::default()
+    };
+
+    let settlement = settle_active(
+        &pool,
+        player_id,
+        &active,
+        DungeonCompletion {
+            star: 2,
+            total_round: 1,
+            multiplier: 1,
+            fight_group: active.fight_group.as_ref(),
+        },
+        &DungeonRecordStatus::default(),
+    )
+    .await
+    .unwrap();
+
+    // Both difficulties end up cleared in the same settlement.
+    assert_eq!(dungeons::episode_star(&pool, player_id, 10403).await.unwrap(), 2);
+    assert_eq!(
+        dungeons::episode_star(&pool, player_id, chain.id).await.unwrap(),
+        2
+    );
+    assert_eq!(settlement.extra_dungeon_updates.len(), 1);
+    let pushed = settlement.extra_dungeon_updates[0]
+        .dungeon_info
+        .clone()
+        .unwrap();
+    assert_eq!(pushed.episode_id, Some(chain.id));
+    assert_eq!(pushed.chapter_id, Some(chain.chapter_id));
+    assert_eq!(pushed.star, Some(2));
+
+    // The fairytale first-clear bonus rides along: Clear Drop x20 + Milled Magnesia x3.
+    let first_bonus = settlement.end_dungeon.first_bonus;
+    assert!(
+        first_bonus
+            .iter()
+            .any(|material| material.materil_id == Some(2) && material.quantity == Some(20)),
+        "{first_bonus:?}"
+    );
+    assert!(
+        first_bonus.iter().any(|material| material.materil_id == Some(110_202)
+            && material.quantity == Some(3)),
+        "{first_bonus:?}"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>(
+            "SELECT quantity FROM items WHERE user_id = 36 AND item_id = 110202"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        3
+    );
+
+    // Replaying the stage must not pay the fairytale first-clear bonus twice.
+    let replay = ActiveBattle {
+        fight_id: Some(
+            battle_db::create_fight_instance(
+                &pool,
+                battle_db::NewFightInstance {
+                    user_id: player_id,
+                    episode_id: episode.id,
+                    battle_id: episode.battle_id,
+                    multiplication: 1,
+                    entry_cost: "{}",
+                    checkpoint: "{}",
+                    created_at: 0,
+                },
+            )
+            .await
+            .unwrap(),
+        ),
+        chapter_id: episode.chapter_id,
+        episode_id: episode.id,
+        battle_id: episode.battle_id,
+        fight_group: Some(Default::default()),
+        ..Default::default()
+    };
+    let replay_settlement = settle_active(
+        &pool,
+        player_id,
+        &replay,
+        DungeonCompletion {
+            star: 2,
+            total_round: 1,
+            multiplier: 1,
+            fight_group: replay.fight_group.as_ref(),
+        },
+        &DungeonRecordStatus::default(),
+    )
+    .await
+    .unwrap();
+
+    assert!(replay_settlement.end_dungeon.first_bonus.is_empty());
+    assert_eq!(
+        replay_settlement.extra_dungeon_updates.len(),
+        1,
+        "the fairytale star is still reported on replay"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>(
+            "SELECT quantity FROM items WHERE user_id = 36 AND item_id = 110202"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        3
     );
 }
 

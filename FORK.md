@@ -8,6 +8,7 @@ local gameplay fix or build/deploy knowledge that came out of running it. Upstre
 | # | Patch | Area | Base commit |
 |---|---|---|---|
 | 1 | Room synthesis consumed materials but never granted the product | `database`, `logic`, `gameserver` | `153b62bd` |
+| 2 | Story clears never cleared the fairytale difficulty of the same stage | `config`, `gameserver` | `6d79875d` |
 
 ---
 
@@ -56,8 +57,55 @@ left at `finish_count = 0`, and the client receives a normal "material gained" p
 Timed lines are untouched.
 
 **Verification.** `cargo test -p logic` (341 passing) and `cargo test -p gameserver`
-(120 passing). Confirmed in game on a live server: normal and multi-tier crafting both
-credit the backpack.
+(120 passing at the time; 121 after patch 2). Confirmed in game on a live server: normal
+and multi-tier crafting both credit the backpack.
+
+---
+
+## 2. Story clears never cleared the fairytale difficulty of the same stage
+
+**Symptom.** From the 4th story chapter onwards every stage is offered in three
+difficulties, and the leftmost one (the fairytale / drama mode) never lit up. Clearing a
+stage on story difficulty left its fairytale stars dark until the next login, and often
+permanently. The MUIP "clear the whole chapter" action had the same gap: it filled in the
+story and hard difficulties but left the fairytale chapters untouched.
+
+**Root cause.** Two independent halves:
+
+1. *Settlement only knew about the episode that was played.*
+   `settle_completion_in_transaction` wrote progress for `episode_id` (e.g. `10403`) and
+   pushed one `DungeonUpdatePush`. The fairytale variant of the same stage is a separate
+   episode in a separate chapter (`403` in chapter `4`), linked back through
+   `Episode::chain_episode` — which nothing ever read. Since the client only ever asks the
+   server about the episode ids it already knows, the fairytale row stayed at star 0 and no
+   push told the map to redraw it.
+2. *The chapter family logic ignored the fairytale chapters.*
+   `ChapterKind::is_story_family` accepted only `Story (1)` and `Hard (2)`, so `type = 28`
+   chapters (added from the 4th chapter onwards) were treated as standalone: neither
+   `chapter_family_ids(104)` nor `episode_family_ids(10403)` reached them, and a GM unlock
+   took the two-member family at face value. Matching on `name` could not fix it either,
+   because fairytale episodes are **unnamed** and would have matched their whole chapter.
+
+**Fix.**
+
+| File | Change |
+|---|---|
+| `config/src/dungeon.rs` | Added `ChapterKind::Drama = 28` and accepted it in `is_story_family`, so a story chapter's family is `[4, 104, 204]`. Reworked `episode_family_ids` to resolve an unnamed episode through `chain_episode` first (new `named_counterpart` helper), then match names, then pull `chain_episode` from every member, so all three of `403 / 10403 / 20401` report the same family. Family ids are now sorted, which also makes `chapter_family_ids` deterministic. |
+| `gameserver/src/dungeon/settlement.rs` | `DungeonSettlement` gained `extra_dungeon_updates`. Inside the same transaction the settlement now also writes the `chain_episode` episode's progress (same star) and pushes it; on the fairytale episode's first clear it additionally settles that episode's rewards, because the client never visits that episode and so would never earn them. |
+| `gameserver/src/handlers/dungeon.rs` | Pushes `extra_dungeon_updates` between the main `DungeonUpdatePushCmd` and `DungeonEndDungeonPushCmd`, so the fairytale stars light up without a relog. |
+
+**Why the reward rides along.** Fairytale episodes carry a first-clear bonus (`firstBonus`,
+e.g. Clear Drop x20 + 3 materials) but zero repeat and zero advanced bonus. The bonus is
+granted on `first_pass = (previous_star == 0)`, so writing the progress row alone would
+have consumed that first pass silently and the reward could never be earned again.
+Settling it together costs nothing extra on replays: a second clear sees
+`previous_star > 0` and grants nothing.
+
+**Verification.** `cargo test -p config` (12 passing), `cargo test -p logic dungeon`
+(15 passing), `cargo test -p logic` (341 passing),
+`RUST_MIN_STACK=33554432 cargo test -p gameserver` (121 passing). New tests cover the
+family mapping for both directions and a full settlement that must write both episodes,
+push the fairytale update, pay its first-clear bonus exactly once.
 
 ---
 

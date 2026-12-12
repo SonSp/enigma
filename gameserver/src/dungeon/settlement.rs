@@ -21,6 +21,9 @@ pub struct DungeonSettlement {
     pub hero_ids: Vec<i32>,
     pub rewards: AppliedRewards,
     pub dungeon_update: DungeonUpdatePush,
+    /// Progress of the fairytale (`chain_episode`) counterparts cleared alongside the main
+    /// episode. Pushed as extra `DungeonUpdatePushCmd` so their stars light up immediately.
+    pub extra_dungeon_updates: Vec<DungeonUpdatePush>,
     pub open_infos: Vec<sonettobuf::OpenInfo>,
     pub end_dungeon: EndDungeonPush,
     pub compose_push: Option<sonettobuf::TowerComposeFightSettlePush>,
@@ -160,9 +163,41 @@ async fn settle_completion_in_transaction(
     };
     let completion_rewards =
         logic::dungeon::completion_rewards(episode, first_pass, previous_star, star, multiplier);
-    let rewards = reward::RewardManager::new(player_id)
+    let mut first_bonus_changes = completion_rewards.first_bonus.clone();
+    let mut rewards = reward::RewardManager::new(player_id)
         .apply_dungeon_in_transaction(tx, completion_rewards.rewards)
         .await?;
+    // Clearing the story difficulty also clears the fairytale one on the same stage, and
+    // nothing else ever grants that difficulty's first-clear reward.
+    let mut extra_dungeon_updates = Vec::new();
+    if let Some(chain) = chain_episode_to_settle(episode) {
+        let chain_previous_star =
+            dungeons::episode_star_in_transaction(tx, player_id, chain.id).await?;
+        let (chain_dungeon, chain_type_nums) = dungeons::update_dungeon_progress_in_transaction(
+            tx,
+            player_id,
+            chain.chapter_id,
+            chain.id,
+            star,
+            1,
+        )
+        .await?;
+        if chain_previous_star == 0 {
+            // The fairytale episode pays no repeat reward, so this adds its first-clear
+            // bonus only. Its own multiplier is 1: the stage itself costs nothing.
+            let chain_completion =
+                logic::dungeon::completion_rewards(chain, true, 0, star, 1);
+            first_bonus_changes.extend(chain_completion.first_bonus);
+            let chain_rewards = reward::RewardManager::new(player_id)
+                .apply_dungeon_in_transaction(tx, chain_completion.rewards)
+                .await?;
+            rewards.extend(chain_rewards);
+        }
+        extra_dungeon_updates.push(DungeonUpdatePush {
+            dungeon_info: Some(chain_dungeon.into()),
+            chapter_type_nums: chain_type_nums.into_iter().map(Into::into).collect(),
+        });
+    }
     let open_infos = open_infos::reconcile_progression_in_transaction(tx, player_id).await?;
 
     Ok(DungeonSettlement {
@@ -173,12 +208,13 @@ async fn settle_completion_in_transaction(
             dungeon_info: Some(dungeon_info.into()),
             chapter_type_nums: chapter_type_nums.into_iter().map(Into::into).collect(),
         },
+        extra_dungeon_updates,
         open_infos,
         end_dungeon: EndDungeonPush {
             chapter_id: Some(chapter_id),
             episode_id: Some(episode_id),
             player_exp: Some(completion_rewards.player_exp),
-            first_bonus: material_data(completion_rewards.first_bonus),
+            first_bonus: material_data(first_bonus_changes),
             normal_bonus: material_data(completion_rewards.normal_bonus),
             star: Some(star),
             advenced_bonus: material_data(completion_rewards.advanced_bonus),
@@ -297,4 +333,15 @@ fn material_data(changes: Vec<(u32, u32, i32)>) -> Vec<MaterialData> {
             quantity: Some(quantity),
         })
         .collect()
+}
+
+/// The fairytale-mode episode paired with `episode` through `chain_episode`, when clearing
+/// this one should clear that one too. Only story episodes carry the link.
+fn chain_episode_to_settle(
+    episode: &config::episode::Episode,
+) -> Option<&'static config::episode::Episode> {
+    if episode.chain_episode <= 0 || episode.chain_episode == episode.id {
+        return None;
+    }
+    configs::get().episode.get(episode.chain_episode)
 }

@@ -861,6 +861,11 @@ async fn send_dungeon_settlement(
     push::send_instruction_dungeon_progression(ctx, player_id).await?;
     ctx.notify(CmdId::DungeonUpdatePushCmd, settlement.dungeon_update)
         .await?;
+    // Fairytale counterparts clear with the story stage, so their stars must light up now
+    // rather than after the next login.
+    for extra_update in settlement.extra_dungeon_updates {
+        ctx.notify(CmdId::DungeonUpdatePushCmd, extra_update).await?;
+    }
     ctx.notify(CmdId::DungeonEndDungeonPushCmd, settlement.end_dungeon)
         .await
 }

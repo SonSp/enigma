@@ -123,6 +123,7 @@ This fork adds the following on top of upstream. Full write-up in [FORK.md](FORK
 | Date | Change |
 |---|---|
 | 2026-12-12 | **Room synthesis now credits its product.** Crafting in the wilderness Wishing Spring (如愿甘泉 / *DOOR OF CREATION*) used to consume the ingredients and never grant the result, because crafting recipes have no `cost_time` and were routed into the idle-production timer queue, which nothing collects. Crafted output is now applied immediately inside the same transaction, one-click multi-tier chains work, and timed production lines (微尘钟楼 / 利齿市集) are unchanged. |
+| 2026-12-12 | **Story clears also clear the fairytale difficulty.** Every stage from the 4th chapter on exists in three difficulties, but clearing the story one never lit the fairytale stars and the MUIP chapter unlock skipped those chapters entirely: `chain_episode` was never read by the settlement, and `type = 28` (drama) chapters were missing from the chapter family. Both are fixed, and the fairytale first-clear bonus is granted once along with the story clear. |
 
 ---
 
