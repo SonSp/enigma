@@ -19,17 +19,23 @@ pub async fn on_start_production_line(
     let rooms = ctx.player()?.room;
     let msg = StartProductionLineRequest::decode(&req.data[..])?;
     let line_id = msg.id.ok_or(AppError::InvalidRequest)?;
-    let formula_id = msg
+    // Keep every step: one-click crafting across tiers sends the whole chain in order.
+    let formula_produces: Vec<(i32, i32)> = msg
         .formula_produce
-        .first()
-        .and_then(|formula| formula.formula_id);
-    let count = msg
-        .formula_produce
-        .first()
-        .and_then(|formula| formula.count)
-        .unwrap_or(1);
+        .iter()
+        .filter_map(|formula| {
+            formula
+                .formula_id
+                .map(|formula_id| (formula_id, formula.count.unwrap_or(1)))
+        })
+        .collect();
     let outcome = rooms
-        .start_production_line(ctx.state.db, ctx.state.tables, line_id, formula_id, count)
+        .start_production_line(
+            ctx.state.db,
+            ctx.state.tables,
+            line_id,
+            &formula_produces,
+        )
         .await?;
     push::send_cost_pushes(
         ctx,
@@ -38,12 +44,22 @@ pub async fn on_start_production_line(
         outcome.consumed_currency_ids,
     )
     .await?;
+    if !outcome.reward_material_changes.is_empty() {
+        push::send_applied_reward_pushes(
+            ctx,
+            player_id,
+            outcome.rewards,
+            outcome.reward_material_changes,
+            Some(MaterialGetApproach::RoomProductChange),
+        )
+        .await?;
+    }
     task_events::notify(
         ctx,
         player_id,
         TaskEvent::ProductionLine {
             action: ProductionLineAction::Create,
-            count,
+            count: outcome.total_count,
         },
     )
     .await?;

@@ -16,23 +16,64 @@ impl RoomManager {
         })
     }
 
+    /// Starts a production line.
+    ///
+    /// `formula_produces` carries one `(formula_id, count)` step per crafted formula: the
+    /// client sends the whole chain when it one-click crafts several tiers. An empty slice
+    /// means "start this line as configured" and falls back to its `init_formula`.
+    ///
+    /// Timed lines (微尘钟楼 / 利齿市集) keep their old behaviour: consume now, the client
+    /// collects from the queue with `GainProductionLineCmd`. Instant lines (如愿甘泉
+    /// synthesis) never get collected, so every step's products are granted right here.
     pub async fn start_production_line(
         &self,
         db: &SqlitePool,
         tables: &config::GameDB,
         line_id: i32,
-        formula_id: Option<i32>,
-        count: i32,
+        formula_produces: &[(i32, i32)],
     ) -> Result<ProductionStart, AppError> {
-        let formula_id = formula_id
-            .or_else(|| {
-                tables
-                    .production_line
-                    .get(line_id)
-                    .map(|line| line.init_formula)
-            })
+        let mut steps: Vec<(i32, i32)> = formula_produces
+            .iter()
+            .map(|&(formula_id, count)| (formula_id, count.max(1)))
+            .collect();
+        if steps.is_empty() {
+            let init_formula = tables
+                .production_line
+                .get(line_id)
+                .map(|line| line.init_formula)
+                .ok_or(AppError::InvalidRequest)?;
+            steps.push((init_formula, 1));
+        }
+        let total_count = steps.iter().map(|&(_, count)| count).sum::<i32>();
+        let (first_formula_id, first_count) = steps[0];
+
+        // Read outside any transaction: a single-connection pool would deadlock otherwise.
+        let level = room_ob::get_production_lines(db, self.player_id, &[line_id])
+            .await?
+            .into_iter()
+            .find(|line| line.line_id == line_id)
+            .map(|line| line.level)
             .ok_or(AppError::InvalidRequest)?;
-        let count = count.max(1);
+
+        if room_ob::production_line_is_timed(line_id, first_formula_id, level) {
+            return self
+                .start_timed_production_line(db, tables, line_id, first_formula_id, first_count, total_count)
+                .await;
+        }
+
+        self.synthesize_production_steps(db, tables, line_id, &steps, total_count)
+            .await
+    }
+
+    async fn start_timed_production_line(
+        &self,
+        db: &SqlitePool,
+        tables: &config::GameDB,
+        line_id: i32,
+        formula_id: i32,
+        count: i32,
+        total_count: i32,
+    ) -> Result<ProductionStart, AppError> {
         let formula = tables
             .formula
             .get(formula_id)
@@ -58,6 +99,72 @@ impl RoomManager {
             consumed_item_ids: consumed.item_ids,
             consumed_currency_ids: consumed.currency_ids,
             material_changes: consumed.material_changes,
+            rewards: reward::AppliedRewards::default(),
+            reward_material_changes: Vec::new(),
+            total_count,
+        })
+    }
+
+    /// Crafts every step inside one transaction, so a later step can spend the intermediate
+    /// product produced by an earlier one.
+    async fn synthesize_production_steps(
+        &self,
+        db: &SqlitePool,
+        tables: &config::GameDB,
+        line_id: i32,
+        steps: &[(i32, i32)],
+        total_count: i32,
+    ) -> Result<ProductionStart, AppError> {
+        let mut consumed_item_ids = Vec::new();
+        let mut consumed_currency_ids = Vec::new();
+        let mut material_changes = Vec::new();
+        let mut rewards = reward::AppliedRewards::default();
+        let mut reward_material_changes = Vec::new();
+        let (last_formula_id, last_count) = *steps.last().ok_or(AppError::InvalidRequest)?;
+
+        let mut tx = db.begin().await?;
+        for &(formula_id, count) in steps {
+            let formula = tables
+                .formula
+                .get(formula_id)
+                .ok_or(AppError::InvalidRequest)?;
+            let mut costs = scaled_formula_materials(&formula.cost_material, count);
+            costs.extend(scaled_formula_materials(&formula.cost_score, count));
+            let consumed = reward::consume(&mut tx, self.player_id, &costs).await?;
+            consumed_item_ids.extend(consumed.item_ids);
+            consumed_currency_ids.extend(consumed.currency_ids);
+            merge_material_changes(&mut material_changes, &consumed.material_changes);
+
+            // Crafted output is exact. `scale_production_rewards` models the 荒原 vigor
+            // bonus, which only ever applies to the timed queue, so it must not run here.
+            let produce = scaled_formula_materials(&formula.produce, count);
+            if !produce.is_empty() {
+                merge_material_changes(&mut reward_material_changes, &produce.material_changes());
+                let applied =
+                    reward::apply_in_transaction(&mut tx, db, self.player_id, produce).await?;
+                rewards.extend(applied);
+            }
+        }
+        let production_line = room_ob::start_production_line_in_transaction(
+            &mut tx,
+            self.player_id,
+            line_id,
+            last_formula_id,
+            last_count,
+        )
+        .await?;
+        tx.commit().await?;
+
+        Ok(ProductionStart {
+            reply: StartProductionLineReply {
+                production_line: Some(production_line.into()),
+            },
+            consumed_item_ids,
+            consumed_currency_ids,
+            material_changes,
+            rewards,
+            reward_material_changes,
+            total_count,
         })
     }
 
@@ -120,6 +227,20 @@ pub(super) fn scale_production_rewards(rewards: &mut reward::RewardSet, permille
     }
     for (_, count) in &mut rewards.currencies {
         *count = (i64::from(*count) * i64::from(permille) / 1_000) as i32;
+    }
+}
+
+/// Folds `extra` into `target`, summing the amount of every `(kind, id)` pair so a multi-step
+/// craft reports each material once instead of once per step.
+pub(super) fn merge_material_changes(target: &mut Vec<(u32, u32, i32)>, extra: &[(u32, u32, i32)]) {
+    for &(kind, id, amount) in extra {
+        match target
+            .iter_mut()
+            .find(|(seen_kind, seen_id, _)| *seen_kind == kind && *seen_id == id)
+        {
+            Some((_, _, total)) => *total = total.saturating_add(amount),
+            None => target.push((kind, id, amount)),
+        }
     }
 }
 

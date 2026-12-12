@@ -41,6 +41,13 @@ pub struct ProductionStart {
     pub consumed_item_ids: Vec<u32>,
     pub consumed_currency_ids: Vec<(i32, i32)>,
     pub material_changes: Vec<(u32, u32, i32)>,
+    /// Products crafted on the spot by an instant formula (如愿甘泉 synthesis).
+    /// Empty for timed production lines, whose output stays queued until `GainProductionLine`.
+    pub rewards: reward::AppliedRewards,
+    /// Net item/currency gains of [`Self::rewards`], to push alongside them.
+    pub reward_material_changes: Vec<(u32, u32, i32)>,
+    /// How many crafts the request actually covered (every formula step of a one-click chain).
+    pub total_count: i32,
 }
 
 pub struct ProductionGain {

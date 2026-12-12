@@ -4,6 +4,9 @@
 
 [![Build and Release](https://github.com/yoncodes/enigma/actions/workflows/rust.yml/badge.svg)](https://github.com/yoncodes/enigma/actions/workflows/rust.yml)
 
+> **This is a fork.** It tracks upstream and adds a small set of local patches — see
+> [FORK.md](FORK.md) for what changed and why.
+
 ---
 
 ## What is Enigma?
@@ -110,6 +113,16 @@ http://127.0.0.1:21100
 The default token is `1999`. Change it in `config.toml` 
 
 You can use this to get all the currency and items in the game
+
+---
+
+## Fork changes
+
+This fork adds the following on top of upstream. Full write-up in [FORK.md](FORK.md).
+
+| Date | Change |
+|---|---|
+| 2026-12-12 | **Room synthesis now credits its product.** Crafting in the wilderness Wishing Spring (如愿甘泉 / *DOOR OF CREATION*) used to consume the ingredients and never grant the result, because crafting recipes have no `cost_time` and were routed into the idle-production timer queue, which nothing collects. Crafted output is now applied immediately inside the same transaction, one-click multi-tier chains work, and timed production lines (微尘钟楼 / 利齿市集) are unchanged. |
 
 ---
 

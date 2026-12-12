@@ -246,7 +246,7 @@ pub async fn start_production_line(
     user_id: i64,
     line_id: i32,
     formula_id: i32,
-    requested_count: i32,
+    _requested_count: i32,
 ) -> Result<RoomProductionLine> {
     let level: i32 = sqlx::query_scalar(
         "SELECT level FROM user_room_production_lines WHERE user_id = ? AND line_id = ?",
@@ -257,7 +257,9 @@ pub async fn start_production_line(
     .await?;
     let (finish_count, next_finish_time) = production_timing(line_id, formula_id, level)
         .map(|(_, cost_time)| (0, ServerTime::now_sec_i32().saturating_add(cost_time)))
-        .unwrap_or((requested_count, 0));
+        // Instant formulas are handed to the player by the caller, so the line must end up
+        // with no pending queue at all: a stray count here is never collectable.
+        .unwrap_or((0, 0));
 
     sqlx::query(
         "UPDATE user_room_production_lines
@@ -280,7 +282,7 @@ pub async fn start_production_line_in_transaction(
     user_id: i64,
     line_id: i32,
     formula_id: i32,
-    requested_count: i32,
+    _requested_count: i32,
 ) -> Result<RoomProductionLine> {
     let level: i32 = sqlx::query_scalar(
         "SELECT level FROM user_room_production_lines WHERE user_id = ? AND line_id = ?",
@@ -291,7 +293,9 @@ pub async fn start_production_line_in_transaction(
     .await?;
     let (finish_count, next_finish_time) = production_timing(line_id, formula_id, level)
         .map(|(_, cost_time)| (0, ServerTime::now_sec_i32().saturating_add(cost_time)))
-        .unwrap_or((requested_count, 0));
+        // Instant formulas are handed to the player by the caller, so the line must end up
+        // with no pending queue at all: a stray count here is never collectable.
+        .unwrap_or((0, 0));
 
     sqlx::query_as(
         "UPDATE user_room_production_lines
@@ -566,4 +570,13 @@ fn production_timing(line_id: i32, formula_id: i32, level: i32) -> Option<(i32, 
 pub fn production_line_is_full(line: &RoomProductionLine) -> bool {
     production_timing(line.line_id, line.formula_id, line.level)
         .is_some_and(|(capacity, _)| line.finish_count >= capacity)
+}
+
+/// Whether `line_id` + `formula_id` run on the timed queue (`logic == 1` with a positive
+/// `cost_reserve`/`cost_time`) instead of producing instantly.
+///
+/// This is the single source of truth for that decision: `false` means nothing will ever be
+/// gained from the queue, so the caller must deliver the products itself.
+pub fn production_line_is_timed(line_id: i32, formula_id: i32, level: i32) -> bool {
+    production_timing(line_id, formula_id, level).is_some()
 }

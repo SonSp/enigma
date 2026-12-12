@@ -1,4 +1,5 @@
 use super::*;
+use database::db::game::{currencies, items};
 use database::models::game::block_packages::BlockInfo as StoredBlockInfo;
 use sqlx::sqlite::SqlitePoolOptions;
 
@@ -566,4 +567,198 @@ async fn room_reddot_commands_hide_owned_entries() {
     .unwrap();
     assert_eq!(dots.len(), 2);
     assert!(dots.iter().all(|dot| dot.value == 0));
+}
+
+/// The 如愿甘泉 synthesis station: `logic == 2`, so it never queues and everything the
+/// player crafts has to land in the backpack immediately.
+const SYNTHESIS_LINE_ID: i32 = 7;
+/// 微尘钟楼 timed queue: `logic == 1` with a positive `cost_time`.
+const TIMED_LINE_ID: i32 = 1;
+/// `1#110101#3` + 利齿子儿 ×150 → `1#110102#1`, no `cost_time`.
+const FORMULA_110102: i32 = 3_001_012;
+/// `1#110102#3|1#110502#1` + 利齿子儿 ×300 → `1#110103#1`, no `cost_time`.
+const FORMULA_110103: i32 = 3_001_013;
+/// `2#5#30` with `cost_time = 900` — the timed line's own formula.
+const TIMED_FORMULA: i32 = 2_002_001;
+
+/// A pool with starter data loaded and the synthesis station unlocked. Starter data only
+/// activates lines the initial room level already reaches, which stops at 1.
+async fn synthesis_pool(user_id: i64, username: &str) -> SqlitePool {
+    let pool = room_test_pool(user_id, username).await;
+    database::db::starter_data::load_all_starter_data(&pool, user_id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE user_room_production_lines SET level = 1 WHERE user_id = ? AND line_id = ?")
+        .bind(user_id)
+        .bind(SYNTHESIS_LINE_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool
+}
+
+async fn item_quantity(pool: &SqlitePool, user_id: i64, item_id: i32) -> i32 {
+    sqlx::query_scalar("SELECT quantity FROM items WHERE user_id = ? AND item_id = ?")
+        .bind(user_id)
+        .bind(item_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .unwrap_or(0)
+}
+
+async fn currency_quantity(pool: &SqlitePool, user_id: i64, currency_id: i32) -> i32 {
+    sqlx::query_scalar("SELECT quantity FROM currencies WHERE user_id = ? AND currency_id = ?")
+        .bind(user_id)
+        .bind(currency_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .unwrap_or(0)
+}
+
+async fn production_line_queue(pool: &SqlitePool, user_id: i64, line_id: i32) -> (i32, i32) {
+    sqlx::query_as(
+        "SELECT finish_count, next_finish_time FROM user_room_production_lines
+         WHERE user_id = ? AND line_id = ?",
+    )
+    .bind(user_id)
+    .bind(line_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn instant_synthesis_grants_product_and_leaves_no_queue() {
+    let pool = synthesis_pool(21, "synthesis-instant").await;
+    items::add_item_quantity(&pool, 21, 110_101, 10)
+        .await
+        .unwrap();
+    currencies::set_currency(&pool, 21, 3, 1_000).await.unwrap();
+
+    let outcome = RoomManager::new(21)
+        .start_production_line(
+            &pool,
+            config::configs::get(),
+            SYNTHESIS_LINE_ID,
+            &[(FORMULA_110102, 1)],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(item_quantity(&pool, 21, 110_101).await, 7);
+    assert_eq!(currency_quantity(&pool, 21, 3).await, 850);
+    assert_eq!(item_quantity(&pool, 21, 110_102).await, 1);
+    assert_eq!(outcome.total_count, 1);
+    assert_eq!(
+        outcome.reward_material_changes,
+        vec![(reward::RewardMaterialType::Item.id(), 110_102, 1)]
+    );
+    assert_eq!(outcome.consumed_currency_ids, vec![(3, -150)]);
+    assert_eq!(
+        production_line_queue(&pool, 21, SYNTHESIS_LINE_ID).await,
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn chained_instant_synthesis_spends_intermediate_products() {
+    let pool = synthesis_pool(22, "synthesis-chain").await;
+    for (item_id, quantity) in [(110_101, 10), (110_102, 4), (110_502, 5)] {
+        items::add_item_quantity(&pool, 22, item_id, quantity)
+            .await
+            .unwrap();
+    }
+    currencies::set_currency(&pool, 22, 3, 1_000).await.unwrap();
+
+    let outcome = RoomManager::new(22)
+        .start_production_line(
+            &pool,
+            config::configs::get(),
+            SYNTHESIS_LINE_ID,
+            &[(FORMULA_110102, 1), (FORMULA_110103, 1)],
+        )
+        .await
+        .unwrap();
+
+    // Step 1 crafts one 110102, which step 2 immediately spends three of.
+    assert_eq!(item_quantity(&pool, 22, 110_101).await, 7);
+    assert_eq!(item_quantity(&pool, 22, 110_102).await, 2);
+    assert_eq!(item_quantity(&pool, 22, 110_502).await, 4);
+    assert_eq!(item_quantity(&pool, 22, 110_103).await, 1);
+    assert_eq!(currency_quantity(&pool, 22, 3).await, 550);
+    assert_eq!(outcome.total_count, 2);
+    assert_eq!(
+        outcome.reward_material_changes,
+        vec![
+            (reward::RewardMaterialType::Item.id(), 110_102, 1),
+            (reward::RewardMaterialType::Item.id(), 110_103, 1),
+        ]
+    );
+    assert_eq!(
+        production_line_queue(&pool, 22, SYNTHESIS_LINE_ID).await,
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn failed_synthesis_step_rolls_back_the_whole_chain() {
+    let pool = synthesis_pool(23, "synthesis-rollback").await;
+    items::add_item_quantity(&pool, 23, 110_101, 10)
+        .await
+        .unwrap();
+    items::add_item_quantity(&pool, 23, 110_102, 1)
+        .await
+        .unwrap();
+    currencies::set_currency(&pool, 23, 3, 1_000).await.unwrap();
+
+    // 110502 is missing, so step 2 fails after step 1 already spent 110101 in the same tx.
+    assert!(
+        RoomManager::new(23)
+            .start_production_line(
+                &pool,
+                config::configs::get(),
+                SYNTHESIS_LINE_ID,
+                &[(FORMULA_110102, 1), (FORMULA_110103, 1)],
+            )
+            .await
+            .is_err()
+    );
+
+    assert_eq!(item_quantity(&pool, 23, 110_101).await, 10);
+    assert_eq!(item_quantity(&pool, 23, 110_102).await, 1);
+    assert_eq!(item_quantity(&pool, 23, 110_103).await, 0);
+    assert_eq!(currency_quantity(&pool, 23, 3).await, 1_000);
+}
+
+#[tokio::test]
+async fn timed_production_line_still_queues_instead_of_granting() {
+    let pool = room_test_pool(24, "production-timed").await;
+    database::db::starter_data::load_all_starter_data(&pool, 24)
+        .await
+        .unwrap();
+    let output_currency_before = currency_quantity(&pool, 24, 5).await;
+    let now = common::time::ServerTime::now_sec_i32();
+
+    let outcome = RoomManager::new(24)
+        .start_production_line(
+            &pool,
+            config::configs::get(),
+            TIMED_LINE_ID,
+            &[(TIMED_FORMULA, 40)],
+        )
+        .await
+        .unwrap();
+
+    // A timed line is collected later through GainProductionLineCmd, never granted here.
+    assert!(outcome.rewards.item_ids.is_empty());
+    assert!(outcome.rewards.currency_ids.is_empty());
+    assert!(outcome.reward_material_changes.is_empty());
+    assert_eq!(outcome.total_count, 40);
+
+    let (finish_count, next_finish_time) = production_line_queue(&pool, 24, TIMED_LINE_ID).await;
+    assert_eq!(finish_count, 0);
+    assert!(next_finish_time >= now + 900, "{next_finish_time} vs {now}");
+    assert_eq!(currency_quantity(&pool, 24, 5).await, output_currency_before);
 }
