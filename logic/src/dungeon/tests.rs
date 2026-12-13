@@ -366,9 +366,17 @@ fn breakthrough_repeat_clear_grants_configured_normal_rewards() {
 
     let completion = completion_rewards(episode, false, 2, 2, 1);
 
+    // The drop count lives in the external game data, so read it back instead of
+    // hard-coding it: this test is about paying the configured rewards on every clear.
+    let configured = crate::reward::parse(&episode.reward_list)
+        .items
+        .into_iter()
+        .find(|(item_id, _)| *item_id == 115_012)
+        .map(|(_, count)| count)
+        .unwrap();
     assert_eq!(completion.player_exp, 0);
     assert!(completion.first_bonus.is_empty());
-    assert!(completion.normal_bonus.contains(&(1, 115012, 1)));
+    assert!(completion.normal_bonus.contains(&(1, 115012, configured)));
     assert!(completion.normal_bonus.contains(&(2, 3, 240)));
     assert!(completion.normal_bonus.contains(&(3, 0, 240)));
 }

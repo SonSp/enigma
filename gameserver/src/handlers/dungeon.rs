@@ -550,6 +550,8 @@ pub async fn on_fight_end_fight(
     let mut act128_score_updates = None;
     let mut act229_finish = None;
     let mut weekwalk_update = None;
+    let mut tower_settlement = None;
+    let mut tower_fail_push = None;
     if let Some(active) = active.as_ref() {
         let is_abort = msg.is_abort.unwrap_or(false);
         let compose_handled = tower_compose::matches_battle(active);
@@ -562,6 +564,25 @@ pub async fn on_fight_end_fight(
 
         if !is_abort && won && active.weekwalk_context.is_some() {
             weekwalk_update = settle_weekwalk_victory(ctx, active).await?;
+        } else if !compose_handled && active.tower_type.is_some() {
+            // 迷思海：胜利走塔自己的结算；失败/中断也必须回一个 TowerBattleFinishPush，
+            // 否则客户端拿不到结果，会停在空白的战斗结算界面。
+            if !is_abort && won {
+                tower_settlement =
+                    Some(tower::settle_victory(ctx.state.db, player_id, active).await?);
+            } else {
+                act128_score_updates =
+                    dungeon::act128_score_dungeon_updates(ctx.state.db, player_id, active).await?;
+                let mut settlement = if is_abort {
+                    dungeon::settle_refund(ctx.state.db, player_id, active, false).await?
+                } else {
+                    dungeon::settle_failed(ctx.state.db, player_id, active, true).await?
+                };
+                compose_push = settlement.compose_push.take();
+                refund_settlement = Some(settlement);
+                tower_fail_push =
+                    Some(tower::settle_failed(ctx.state.db, player_id, active).await?);
+            }
         } else if !is_abort
             && won
             && (compose_handled || (active.tower_type.is_none() && active.act229_context.is_none()))
@@ -622,6 +643,12 @@ pub async fn on_fight_end_fight(
     if let Some((update, tasks)) = weekwalk_update {
         ctx.notify(CmdId::WeekwalkInfoUpdatePushCmd, update).await?;
         task_events::notify_tasks(ctx, tasks).await?;
+    }
+    if let Some(settlement) = tower_settlement {
+        send_tower_settlement(ctx, player_id, settlement).await?;
+    }
+    if let Some(finish) = tower_fail_push {
+        ctx.notify(CmdId::TowerBattleFinishPushCmd, finish).await?;
     }
     if let Some(end) = end {
         push::send_end_fight_push(ctx, end).await?;
@@ -711,6 +738,11 @@ pub async fn on_dungeon_end_dungeon(
                 ctx.player_mut()?.battle.clear_active();
                 ctx.notify(CmdId::WeekwalkInfoUpdatePushCmd, update).await?;
                 task_events::notify_tasks(ctx, tasks).await?;
+            } else if !tower_compose::matches_battle(active) && active.tower_type.is_some() {
+                let settlement = tower::settle_victory(ctx.state.db, player_id, active).await?;
+                ctx.player_mut()?.battle.clear_active();
+                send_tower_settlement(ctx, player_id, settlement).await?;
+                push::send_end_fight_push(ctx, dungeon::completed_end_fight(active)).await?;
             } else {
                 let mut settlement = settle_dungeon_victory(ctx, player_id, active).await?;
                 if let Some(compose) = settlement.compose_push.take() {
@@ -736,6 +768,10 @@ pub async fn on_dungeon_end_dungeon(
                     .await?;
             }
             send_refund(ctx, player_id, refund).await?;
+            if !tower_compose::matches_battle(active) && active.tower_type.is_some() {
+                let finish = tower::settle_failed(ctx.state.db, player_id, active).await?;
+                ctx.notify(CmdId::TowerBattleFinishPushCmd, finish).await?;
+            }
             if let Some((dungeon_update, end_dungeon)) = score_updates {
                 ctx.notify(CmdId::DungeonUpdatePushCmd, dungeon_update)
                     .await?;
@@ -867,6 +903,29 @@ async fn send_dungeon_settlement(
         ctx.notify(CmdId::DungeonUpdatePushCmd, extra_update).await?;
     }
     ctx.notify(CmdId::DungeonEndDungeonPushCmd, settlement.end_dungeon)
+        .await
+}
+
+async fn send_tower_settlement(
+    ctx: &mut ConnectionContext,
+    player_id: i64,
+    settlement: tower::TowerBattleSettlement,
+) -> Result<(), AppError> {
+    if !settlement.material_changes.is_empty() {
+        push::send_applied_reward_pushes(
+            ctx,
+            player_id,
+            settlement.rewards,
+            settlement.material_changes,
+            Some(MaterialGetApproach::Tower),
+        )
+        .await?;
+    }
+    if let Some(layer_update) = settlement.layer_update {
+        ctx.notify(CmdId::TowerLayerUpdatePushCmd, layer_update)
+            .await?;
+    }
+    ctx.notify(CmdId::TowerBattleFinishPushCmd, settlement.finish_push)
         .await
 }
 

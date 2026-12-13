@@ -2,7 +2,7 @@ use crate::models::game::tower::*;
 use anyhow::Result;
 use common::time::ServerTime;
 use sonettobuf;
-use sqlx::SqlitePool;
+use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::collections::BTreeMap;
 
 pub async fn get_tower_info(
@@ -699,83 +699,240 @@ pub async fn rename_active_talent_plan(
     Ok(result.rows_affected() == 1)
 }
 
-/// Update tower layer score after battle
-pub async fn update_tower_layer_score(
-    pool: &SqlitePool,
+// ---------------------------------------------------------------------------
+// Settlement helpers
+//
+// Every helper below is transaction scoped: callers run a whole tower settlement
+// in one transaction, and the shared test pool only has a single connection, so a
+// helper must never reach for `&SqlitePool` while the transaction is open.
+// ---------------------------------------------------------------------------
+
+/// Creates the `user_towers` row for this tower if the player never touched it.
+pub async fn ensure_tower_in_transaction(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    tower_type: i32,
+    tower_id: i32,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO user_towers
+             (user_id, tower_type, tower_id, pass_layer_id, history_high_score, params)
+         VALUES (?, ?, ?, 0, 0, '')",
+    )
+    .bind(user_id)
+    .bind(tower_type)
+    .bind(tower_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Records this layer's score, inserting the row the first time it is cleared.
+pub async fn upsert_tower_layer_in_transaction(
+    tx: &mut Transaction<'_, Sqlite>,
     user_id: i64,
     tower_type: i32,
     tower_id: i32,
     layer_id: i32,
     score: i32,
 ) -> sqlx::Result<()> {
-    // Update current and history high scores
     sqlx::query(
-        "UPDATE user_tower_layers
-         SET curr_high_score = ?,
-             history_high_score = MAX(history_high_score, ?)
-         WHERE user_id = ? AND tower_type = ? AND tower_id = ? AND layer_id = ?",
+        "INSERT INTO user_tower_layers
+             (user_id, tower_type, tower_id, layer_id, curr_high_score, history_high_score)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, tower_type, tower_id, layer_id) DO UPDATE SET
+             curr_high_score = excluded.curr_high_score,
+             history_high_score = MAX(user_tower_layers.history_high_score, excluded.history_high_score)",
     )
-    .bind(score)
-    .bind(score)
     .bind(user_id)
     .bind(tower_type)
     .bind(tower_id)
     .bind(layer_id)
-    .execute(pool)
+    .bind(score)
+    .bind(score)
+    .execute(&mut **tx)
     .await?;
-
     Ok(())
 }
 
-/// Update tower episode status
-pub async fn update_tower_episode_status(
-    pool: &SqlitePool,
+/// Marks one sub episode of a layer as cleared (inserting on first clear).
+pub async fn upsert_tower_episode_in_transaction(
+    tx: &mut Transaction<'_, Sqlite>,
     user_id: i64,
     tower_type: i32,
     tower_id: i32,
     layer_id: i32,
     episode_id: i32,
     status: i32,
+    assist_boss_id: i32,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "UPDATE user_tower_episodes
-         SET status = ?
-         WHERE user_id = ? AND tower_type = ? AND tower_id = ? AND layer_id = ? AND episode_id = ?",
+        "INSERT INTO user_tower_episodes
+             (user_id, tower_type, tower_id, layer_id, episode_id, status, assist_boss_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, tower_type, tower_id, layer_id, episode_id) DO UPDATE SET
+             status = excluded.status,
+             assist_boss_id = excluded.assist_boss_id",
     )
-    .bind(status)
     .bind(user_id)
     .bind(tower_type)
     .bind(tower_id)
     .bind(layer_id)
     .bind(episode_id)
-    .execute(pool)
+    .bind(status)
+    .bind(assist_boss_id)
+    .execute(&mut **tx)
     .await?;
+    Ok(())
+}
+
+/// Replaces the roster recorded for one sub episode.
+///
+/// Towers lock the heroes (and psychubes) used on a layer's earlier sub episodes, so the
+/// roster has to follow the latest clear. `heroes` holds `(hero_id, trial_id, equip_uids)`
+/// pairs; callers drop empty and trial slots before calling.
+pub async fn replace_tower_episode_heroes_in_transaction(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    tower_type: i32,
+    tower_id: i32,
+    layer_id: i32,
+    episode_id: i32,
+    heroes: &[(i32, i32, Vec<i64>)],
+) -> sqlx::Result<()> {
+    for table in [
+        "user_tower_episode_hero_equips",
+        "user_tower_episode_heroes",
+    ] {
+        sqlx::query(&format!(
+            "DELETE FROM {table}
+             WHERE user_id = ? AND tower_type = ? AND tower_id = ?
+               AND layer_id = ? AND episode_id = ?"
+        ))
+        .bind(user_id)
+        .bind(tower_type)
+        .bind(tower_id)
+        .bind(layer_id)
+        .bind(episode_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    for (hero_id, trial_id, equip_uids) in heroes {
+        sqlx::query(
+            "INSERT INTO user_tower_episode_heroes
+                 (user_id, tower_type, tower_id, layer_id, episode_id, hero_id, trial_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(user_id)
+        .bind(tower_type)
+        .bind(tower_id)
+        .bind(layer_id)
+        .bind(episode_id)
+        .bind(hero_id)
+        .bind(trial_id)
+        .execute(&mut **tx)
+        .await?;
+
+        for equip_uid in equip_uids {
+            sqlx::query(
+                "INSERT OR IGNORE INTO user_tower_episode_hero_equips
+                     (user_id, tower_type, tower_id, layer_id, episode_id, hero_id, equip_uid)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(user_id)
+            .bind(tower_type)
+            .bind(tower_id)
+            .bind(layer_id)
+            .bind(episode_id)
+            .bind(hero_id)
+            .bind(equip_uid)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
 
     Ok(())
 }
 
-/// Update tower pass layer
-pub async fn update_tower_pass_layer(
-    pool: &SqlitePool,
+/// Sub episodes of `layer_id` the player has already cleared.
+pub async fn tower_layer_passed_episodes_in_transaction(
+    tx: &mut Transaction<'_, Sqlite>,
     user_id: i64,
     tower_type: i32,
     tower_id: i32,
-    pass_layer_id: i32,
+    layer_id: i32,
+) -> sqlx::Result<Vec<i32>> {
+    sqlx::query_scalar(
+        "SELECT episode_id FROM user_tower_episodes
+         WHERE user_id = ? AND tower_type = ? AND tower_id = ? AND layer_id = ?
+           AND status >= 1
+         ORDER BY episode_id",
+    )
+    .bind(user_id)
+    .bind(tower_type)
+    .bind(tower_id)
+    .bind(layer_id)
+    .fetch_all(&mut **tx)
+    .await
+}
+
+/// Raises `pass_layer_id` / `history_high_score` to at least the given values and returns
+/// the `pass_layer_id` from before the update, so callers can tell a first clear from a
+/// replay.
+pub async fn advance_tower_pass_layer_in_transaction(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    tower_type: i32,
+    tower_id: i32,
+    layer_id: i32,
     history_high_score: i32,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<i32> {
+    let previous = sqlx::query_scalar(
+        "SELECT pass_layer_id FROM user_towers
+         WHERE user_id = ? AND tower_type = ? AND tower_id = ?",
+    )
+    .bind(user_id)
+    .bind(tower_type)
+    .bind(tower_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .unwrap_or_default();
+
     sqlx::query(
         "UPDATE user_towers
          SET pass_layer_id = MAX(pass_layer_id, ?),
              history_high_score = MAX(history_high_score, ?)
          WHERE user_id = ? AND tower_type = ? AND tower_id = ?",
     )
-    .bind(pass_layer_id)
+    .bind(layer_id)
     .bind(history_high_score)
     .bind(user_id)
     .bind(tower_type)
     .bind(tower_id)
-    .execute(pool)
+    .execute(&mut **tx)
     .await?;
 
-    Ok(())
+    Ok(previous)
+}
+
+/// Records a cleared boss tutorial stage. Returns `true` only for the first clear.
+pub async fn insert_tower_pass_teach_in_transaction(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    tower_type: i32,
+    tower_id: i32,
+    teach_id: i32,
+) -> sqlx::Result<bool> {
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO user_tower_pass_teaches (user_id, tower_type, tower_id, teach_id)
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(tower_type)
+    .bind(tower_id)
+    .bind(teach_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
